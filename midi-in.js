@@ -38,3 +38,92 @@ export function parseMidi(data) {
   }
   return null;
 }
+
+/**
+ * Wire a button to MIDI input. Pressing it asks the browser for MIDI and listens to every keyboard
+ * connected, including ones plugged in later; pressing it again turns MIDI off and keeps it off, so
+ * the keyboard can play another program alone. Once on, it comes back on by itself on later visits.
+ *
+ * @param {HTMLElement} button
+ * @param {object} hooks  every hook is optional
+ *   noteOn(note, velocity)   MIDI note number; velocity 0..1
+ *   noteOff(note)
+ *   bend(value)              pitch wheel, -1..1
+ *   mod(value)               mod wheel (controller 1), 0..1
+ *   sustain(down)            sustain pedal (controller 64)
+ *   cc(controller, value)    every controller, including the two above; value 0..1
+ *   clock() start() continue() stop()   MIDI clock (24 per quarter note) and transport
+ *   allOff()                 MIDI was turned off: let go of everything it was holding
+ *   status(text)             a line for the user ("KeyStep 37 connected", "MIDI off", ...)
+ *   active(on)               whether a keyboard is connected, for the button's pressed state
+ * @param {object} [options]
+ *   storageKey  localStorage key that remembers MIDI is on (default 'midiIn'; null to never remember)
+ * @returns {{ feed(bytes): void, isOn(): boolean }}  feed() handles bytes as if a keyboard sent them
+ */
+export function initMidiIn(button, hooks = {}, { storageKey = 'midiIn' } = {}) {
+  let access = null;
+  const call = (name, ...args) => { if (typeof hooks[name] === 'function') hooks[name](...args); };
+  const remember = on => {
+    if (!storageKey) return;
+    try { if (on) localStorage.setItem(storageKey, '1'); else localStorage.removeItem(storageKey); } catch (_) { /* storage blocked */ }
+  };
+  const names = () => (access ? [...access.inputs.values()].map(i => i.name).filter(Boolean) : []);
+
+  function handle(data) {
+    const m = parseMidi(data);
+    if (!m) return;
+    if (m.type === 'noteOn') call('noteOn', m.note, m.velocity);
+    else if (m.type === 'noteOff') call('noteOff', m.note);
+    else if (m.type === 'bend') call('bend', m.value);
+    else if (m.type === 'cc') {
+      call('cc', m.controller, m.value);
+      if (m.controller === 1) call('mod', m.value);
+      if (m.controller === 64) call('sustain', m.value >= 64 / 127);
+    } else call(m.type);
+  }
+  const onMessage = e => handle(e.data);
+
+  function attach() {
+    for (const input of access.inputs.values()) input.onmidimessage = onMessage;
+    const list = names();
+    call('active', list.length > 0);
+    call('status', list.length ? list.join(', ') + ' connected' : 'MIDI on · plug in a keyboard');
+  }
+
+  async function connect(quiet) {
+    if (!navigator.requestMIDIAccess) {
+      if (!quiet) call('status', 'this browser has no MIDI: use Chrome, Edge or Firefox');
+      return;
+    }
+    try {
+      access = await navigator.requestMIDIAccess();
+    } catch (_) {
+      if (!quiet) call('status', 'MIDI not allowed: allow it in the site settings');
+      remember(false);
+      return;
+    }
+    remember(true);
+    access.onstatechange = attach;
+    attach();
+  }
+
+  function disconnect() {
+    if (access) {
+      for (const input of access.inputs.values()) input.onmidimessage = null;
+      access.onstatechange = null;
+      access = null;
+    }
+    remember(false);
+    call('allOff');
+    call('active', false);
+    call('status', 'MIDI off');
+  }
+
+  button.addEventListener('click', () => (access ? disconnect() : connect(false)));
+
+  let remembered = false;
+  if (storageKey) { try { remembered = localStorage.getItem(storageKey) === '1'; } catch (_) { /* storage blocked */ } }
+  if (remembered) connect(true);
+
+  return { feed: handle, isOn: () => !!access };
+}
